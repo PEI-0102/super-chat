@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Python 多功能聊天室</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
+    <style>
+        /* CSS 樣式：左側列表、右側聊天 */
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { font-family: '微軟正黑體', sans-serif; background: #2c3e50; height: 100vh; display: flex; overflow: hidden; }
+
+        /* 登入遮罩 */
+        #login-overlay {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.9); z-index: 999;
+            display: flex; justify-content: center; align-items: center; flex-direction: column;
+        }
+        #login-box { background: white; padding: 2rem; border-radius: 10px; text-align: center; width: 300px;}
+        input { padding: 10px; border: 1px solid #ccc; border-radius: 4px; width: 80%; margin-bottom: 10px;}
+        button { padding: 10px 20px; background: #27ae60; color: white; border: none; cursor: pointer; border-radius: 4px; }
+        button:hover { background: #2ecc71; }
+
+        /* 左側 Sidebar */
+        #sidebar {
+            width: 250px; background: #34495e; color: white; display: flex; flex-direction: column; border-right: 1px solid #222;
+        }
+        .sidebar-header { padding: 15px; background: #2c3e50; border-bottom: 1px solid #444; display: flex; justify-content: space-between; align-items: center;}
+        .plus-btn { background: #3498db; width: 30px; height: 30px; border-radius: 50%; line-height: 30px; text-align: center; cursor: pointer; }
+        
+        .room-list { flex: 1; overflow-y: auto; }
+        .room-item { padding: 15px; cursor: pointer; border-bottom: 1px solid #2c3e50; }
+        .room-item:hover { background: #2c3e50; }
+        .room-item.active { background: #16a085; }
+
+        /* 右側聊天區 */
+        #chat-area { flex: 1; display: flex; flex-direction: column; background: #ecf0f1; }
+        
+        #top-bar {
+            padding: 10px 20px; background: white; border-bottom: 1px solid #ccc;
+            display: flex; justify-content: space-between; align-items: center; height: 60px;
+        }
+        #room-title { font-weight: bold; font-size: 1.2em; }
+        
+        #messages { flex: 1; padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+        
+        /* 訊息氣泡 */
+        .message { max-width: 70%; padding: 8px 12px; border-radius: 10px; position: relative; word-wrap: break-word; }
+        .message.system { align-self: center; background: #bdc3c7; font-size: 0.8em; color: #555; }
+        .message.self { align-self: flex-end; background: #2ecc71; color: white; }
+        .message.other { align-self: flex-start; background: white; border: 1px solid #ccc; }
+        .meta { font-size: 0.7em; margin-bottom: 4px; opacity: 0.8; }
+
+        /* 底部輸入 */
+        #form { padding: 10px; background: #bdc3c7; display: flex; gap: 10px; }
+        #msg-input { flex: 1; }
+
+        /* 成員列表與踢人 */
+        #member-list-display { font-size: 0.85em; color: #555; }
+        .kick-btn { background: #c0392b; color: white; border: none; padding: 2px 6px; margin-left: 5px; cursor: pointer; border-radius: 3px; font-size: 0.8em;}
+        .invite-btn { background: #2980b9; padding: 5px 10px; margin-left: 10px; font-size: 0.9em;}
+        
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+
+    <div id="login-overlay">
+        <div id="login-box">
+            <h3>輸入暱稱開始聊天</h3><br>
+            <input type="text" id="nickname-input" placeholder="你的暱稱" autocomplete="off">
+            <button onclick="login()">進入</button>
+        </div>
+    </div>
+
+    <div id="sidebar">
+        <div class="sidebar-header">
+            <span>聊天室列表</span>
+            <div class="plus-btn" onclick="createRoomPrompt()">+</div>
+        </div>
+        <div id="room-list" class="room-list">
+            </div>
+        <div style="padding: 10px; text-align: center; font-size: 0.8em; color: #aaa;">
+            我是: <span id="my-name"></span>
+        </div>
+    </div>
+
+    <div id="chat-area">
+        <div id="top-bar">
+            <div id="room-title">未選擇聊天室</div>
+            <div id="controls" class="hidden" style="display:flex; align-items:center;">
+                <span id="member-list-display">成員: </span>
+                <button class="invite-btn" onclick="inviteUser()">邀請他人</button>
+            </div>
+        </div>
+
+        <div id="messages"></div>
+
+        <form id="form" onsubmit="event.preventDefault(); sendMessage();">
+            <input id="msg-input" autocomplete="off" placeholder="輸入訊息..." disabled />
+            <button type="submit" id="send-btn" disabled>傳送</button>
+        </form>
+    </div>
+
+    <script>
+        const socket = io();
+        let myNickname = "";
+        let currentRoom = "";
+        
+        // 儲存聊天紀錄 { '房名': [html, html...] }
+        let chatHistory = {};
+        // 已加入的房間
+        let joinedRooms = [];
+
+        // 1. 登入邏輯
+        function login() {
+            const name = document.getElementById('nickname-input').value.trim();
+            if(name) {
+                socket.emit('set_nickname', name);
+            }
+        }
+
+        socket.on('login_success', (name) => {
+            myNickname = name;
+            document.getElementById('my-name').innerText = name;
+            document.getElementById('login-overlay').style.display = 'none';
+            // 預設自動加入大廳
+            joinRoom('大廳');
+        });
+
+        socket.on('error_msg', (msg) => alert(msg));
+
+        // 2. 房間切換與創建
+        function createRoomPrompt() {
+            const room = prompt("請輸入新房間名稱：");
+            if(room) joinRoom(room);
+        }
+
+        function joinRoom(room) {
+            // 如果已經加入過，直接切換顯示
+            if(joinedRooms.includes(room)) {
+                switchRoomUI(room);
+                return;
+            }
+            // 告訴後端我要加入
+            socket.emit('join_room_event', room);
+        }
+
+        // 後端確認加入成功後
+        socket.on('room_joined', (room) => {
+            if(!joinedRooms.includes(room)) {
+                joinedRooms.push(room);
+                chatHistory[room] = []; // 初始化歷史紀錄
+            }
+            renderRoomList();
+            switchRoomUI(room);
+        });
+
+        function switchRoomUI(room) {
+            currentRoom = room;
+            document.getElementById('room-title').innerText = room;
+            document.getElementById('controls').classList.remove('hidden');
+            document.getElementById('msg-input').disabled = false;
+            document.getElementById('send-btn').disabled = false;
+
+            // 渲染該房間的歷史訊息
+            const msgBox = document.getElementById('messages');
+            msgBox.innerHTML = chatHistory[room].join('');
+            msgBox.scrollTop = msgBox.scrollHeight;
+
+            renderRoomList(); // 更新高亮
+        }
+
+        function renderRoomList() {
+            const list = document.getElementById('room-list');
+            list.innerHTML = "";
+            joinedRooms.forEach(r => {
+                const div = document.createElement('div');
+                div.className = `room-item ${r === currentRoom ? 'active' : ''}`;
+                div.innerText = r;
+                div.onclick = () => switchRoomUI(r);
+                list.appendChild(div);
+            });
+        }
+
+        // 3. 處理訊息
+        socket.on('chat_message', (data) => appendMessage(data.room, data));
+        socket.on('system_msg', (data) => appendMessage(data.room, data, true));
+
+        function appendMessage(room, data, isSystem=false) {
+            let html = "";
+            if (isSystem) {
+                html = `<div class="message system">${data.time} ${data.text}</div>`;
+            } else {
+                const type = data.user === myNickname ? 'self' : 'other';
+                html = `
+                    <div class="message ${type}">
+                        <div class="meta">${data.user} ${data.time}</div>
+                        ${data.text}
+                    </div>
+                `;
+            }
+
+            // 存入記憶體
+            if(!chatHistory[room]) chatHistory[room] = [];
+            chatHistory[room].push(html);
+
+            // 如果目前正在看這個房間，直接插入 DOM
+            if (room === currentRoom) {
+                const msgBox = document.getElementById('messages');
+                msgBox.innerHTML += html;
+                msgBox.scrollTop = msgBox.scrollHeight;
+            }
+        }
+
+        function sendMessage() {
+            const input = document.getElementById('msg-input');
+            const val = input.value.trim();
+            if(val && currentRoom) {
+                socket.emit('chat_message', { room: currentRoom, msg: val });
+                input.value = "";
+            }
+        }
+
+        // 4. 成員列表與踢人
+        socket.on('update_members', (data) => {
+            if(data.room === currentRoom) {
+                const display = document.getElementById('member-list-display');
+                // 產生 HTML： 自己不能踢自己
+                const html = data.members.map(m => {
+                    if (m === myNickname) return m;
+                    return `${m}<button class="kick-btn" onclick="kick('${m}')">踢</button>`;
+                }).join(', ');
+                display.innerHTML = '成員: ' + html;
+            }
+        });
+
+        function kick(target) {
+            if(confirm(`確定要踢掉 ${target} 嗎？`)) {
+                socket.emit('kick_user', { room: currentRoom, target: target });
+            }
+        }
+
+        // 被踢的處理
+        socket.on('kicked', (room) => {
+            alert(`你已被踢出 [${room}]`);
+            joinedRooms = joinedRooms.filter(r => r !== room);
+            delete chatHistory[room];
+            
+            if(joinedRooms.length > 0) {
+                switchRoomUI(joinedRooms[0]);
+            } else {
+                currentRoom = "";
+                document.getElementById('room-title').innerText = "無聊天室";
+                document.getElementById('messages').innerHTML = "";
+                document.getElementById('controls').classList.add('hidden');
+                renderRoomList();
+            }
+        });
+
+        // 5. 邀請功能
+        function inviteUser() {
+            const target = prompt("請輸入對方的暱稱 (他必須在線上):");
+            if(target) {
+                socket.emit('invite_user', { target: target, room: currentRoom });
+            }
+        }
+
+        socket.on('invite_received', (data) => {
+            if(confirm(`${data.from} 邀請你加入聊天室 [${data.room}]，要加入嗎？`)) {
+                joinRoom(data.room);
+            }
+        });
+
+    </script>
+</body>
+</html>
